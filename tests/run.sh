@@ -95,21 +95,34 @@ run_install() {  # run_install <home-name> <input-file> <log-file>
     printf '%s' "$rc"
 }
 
+# Run the installer against an existing throwaway HOME (does NOT wipe it).
+run_install_existing() {  # run_install_existing <home-name> <input-file> <log-file>
+    local home="$WORK/$1" input="$2" log="$3" rc
+    mkdir -p "$home/Library/LaunchAgents"
+    ( cd "$REPO" && HOME="$home" PATH="$WORK/bin:$PATH" SHOKZ_NO_PAUSE=1 \
+        perl -e 'alarm shift; exec @ARGV' "$BOUND" bash ./install.command ) \
+        < "$input" > "$log" 2>&1
+    rc=$?
+    printf '%s' "$rc"
+}
+
 conf() { printf '%s' "$WORK/$1/.config/shokz-auto-fill/config"; }
 installed_log() { printf '%s/Library/Application Support/ShokzAutoFill/logs/latest.log' "$WORK/$1"; }
 
 start_server ok 18801 || { echo "could not start the fake server"; exit 1; }
 start_server failed 18802
 start_server hang 18803
+start_server many 18805
 
 # ------------------------------------------------------- the straight run -----
 echo "== a normal install =="
-printf 'http://127.0.0.1:18801\ntestuser\ntestpass\nTEST PRO\n7\n' > "$WORK/in1"
+printf 'http://127.0.0.1:18801\ntestuser\ntestpass\nTEST PRO\n7\n\n' > "$WORK/in1"
 rc=$(run_install home1 "$WORK/in1" "$WORK/out1")
 check "exits 0" "$rc" "0"
 check "device name with a space survives" "$(grep -m1 '^DEVICE_NAME=' "$(conf home1)")" 'DEVICE_NAME="TEST PRO"'
 check "username recorded" "$(grep -m1 '^ND_USER=' "$(conf home1)")" 'ND_USER="testuser"'
 check "song count recorded" "$(grep -m1 '^SONG_COUNT=' "$(conf home1)")" 'SONG_COUNT=7'
+check "default playlist is empty (random)" "$(grep -m1 '^PLAYLIST_ID=' "$(conf home1)")" 'PLAYLIST_ID=""'
 check "config is mode 600" "$(stat -f '%Sp' "$(conf home1)")" "-rw-------"
 has "URL authenticated" "$(cat "$WORK/out1")" "1 of 1 authenticated"
 # The credentials are asked for first so the check can run while the rest is
@@ -138,7 +151,7 @@ for v in /Volumes/*; do
     esac
 done
 if [ -n "$spaced" ]; then
-    printf 'http://127.0.0.1:18801\ntestuser\ntestpass\n%s\n5\n' "$spaced" > "$WORK/in2"
+    printf 'http://127.0.0.1:18801\ntestuser\ntestpass\n%s\n5\n\n' "$spaced" > "$WORK/in2"
     rc=$(run_install home2 "$WORK/in2" "$WORK/out2")
     check "exits 0 with a spaced volume" "$rc" "0"
     check "volume listed once, whole" "$(grep -cE "^  [0-9]+\) ${spaced}(  \(.*\))?$" "$WORK/out2")" "1"
@@ -150,7 +163,7 @@ fi
 
 # ------------------------------------------------- back navigation (Escape) ---
 echo "== Escape at the password prompt returns to the username =="
-{ printf 'http://127.0.0.1:18801\nwronguser\n\033'; printf '\ntestuser\ntestpass\nTEST PRO\n5\n'; } > "$WORK/in3"
+{ printf 'http://127.0.0.1:18801\nwronguser\n\033'; printf '\ntestuser\ntestpass\nTEST PRO\n5\n\n'; } > "$WORK/in3"
 rc=$(run_install home3 "$WORK/in3" "$WORK/out3")
 check "exits 0" "$rc" "0"
 check "username asked twice" "$(grep -c '^Username' "$WORK/out3")" "2"
@@ -170,7 +183,7 @@ if [ "$lines" -lt 80 ]; then ok "output stays small ($lines lines)"; else bad "o
 # old raw-mode prompt ate the wrapper and read the rest as end of input, which
 # cancelled the whole run.
 echo "== a pasted URL is accepted =="
-printf '\033[200~http://127.0.0.1:18801\033[201~\ntestuser\ntestpass\nTEST PRO\n5\n' > "$WORK/in7"
+printf '\033[200~http://127.0.0.1:18801\033[201~\ntestuser\ntestpass\nTEST PRO\n5\n\n' > "$WORK/in7"
 rc=$(run_install home7 "$WORK/in7" "$WORK/out7")
 check "exits 0" "$rc" "0"
 check "pasted URL recorded, markers gone" "$(grep -m1 '^ND_URLS=' "$(conf home7)")" 'ND_URLS="http://127.0.0.1:18801"'
@@ -178,7 +191,7 @@ has "pasted URL authenticated" "$(cat "$WORK/out7")" "1 of 1 authenticated"
 
 # An arrow key that reaches the prompt as bytes must never land in the value.
 echo "== stray escape sequences never reach the value =="
-printf 'http://127.0.0.1:18801\033[D\033[D\ntestuser\ntestpass\nTEST PRO\n5\n' > "$WORK/in8"
+printf 'http://127.0.0.1:18801\033[D\033[D\ntestuser\ntestpass\nTEST PRO\n5\n\n' > "$WORK/in8"
 rc=$(run_install home8 "$WORK/in8" "$WORK/out8")
 check "exits 0" "$rc" "0"
 check "URL stored without arrow bytes" "$(grep -m1 '^ND_URLS=' "$(conf home8)")" 'ND_URLS="http://127.0.0.1:18801"'
@@ -187,7 +200,7 @@ has "clean URL authenticated" "$(cat "$WORK/out8")" "1 of 1 authenticated"
 # `back` is what replaces Up/Escape at a terminal now that the line editor owns
 # the arrow keys.
 echo "== typing back returns to the previous question =="
-printf 'http://127.0.0.1:18801\nback\nhttp://127.0.0.1:18801\ntestuser\ntestpass\nTEST PRO\n5\n' > "$WORK/in9"
+printf 'http://127.0.0.1:18801\nback\nhttp://127.0.0.1:18801\ntestuser\ntestpass\nTEST PRO\n5\n\n' > "$WORK/in9"
 rc=$(run_install home9 "$WORK/in9" "$WORK/out9")
 check "exits 0" "$rc" "0"
 check "URL list asked twice" "$(grep -c '^URL(s)' "$WORK/out9")" "2"
@@ -202,14 +215,14 @@ check "exits 0" "$rc" "0"
 check "username asked twice after Escape" "$(grep -c '^Username' "$WORK/out10")" "2"
 has "input running out still cancels" "$(cat "$WORK/out10")" "Cancelled"
 
-printf 'http://127.0.0.1:18801\n\033[A\033[B\ntestuser\ntestpass\nTEST PRO\n5\n' > "$WORK/in11"
+printf 'http://127.0.0.1:18801\n\033[A\033[B\ntestuser\ntestpass\nTEST PRO\n5\n\n' > "$WORK/in11"
 rc=$(run_install home11 "$WORK/in11" "$WORK/out11")
 check "exits 0" "$rc" "0"
 check "Up goes back to the URL list" "$(grep -c '^URL(s)' "$WORK/out11")" "2"
 check "Down comes forward again" "$(grep -m1 '^ND_USER=' "$(conf home11)")" 'ND_USER="testuser"'
 
 echo "== backspace corrects a value =="
-printf 'http://127.0.0.1:18801X\177\ntestuser\ntestpass\nTEST PRO\n5\n' > "$WORK/in12"
+printf 'http://127.0.0.1:18801X\177\ntestuser\ntestpass\nTEST PRO\n5\n\n' > "$WORK/in12"
 rc=$(run_install home12 "$WORK/in12" "$WORK/out12")
 check "exits 0" "$rc" "0"
 check "the deleted character is gone" "$(grep -m1 '^ND_URLS=' "$(conf home12)")" 'ND_URLS="http://127.0.0.1:18801"'
@@ -218,7 +231,7 @@ has "the corrected URL authenticates" "$(cat "$WORK/out12")" "1 of 1 authenticat
 # Going back to fix one answer must not drag the user through the rest of them.
 echo "== fixing a URL re-asks only the URL =="
 # 18804 has nothing listening, so the check reports no answer and offers the fix.
-printf 'http://127.0.0.1:18804\ntestuser\ntestpass\nTEST PRO\n5\ny\nhttp://127.0.0.1:18801\n' > "$WORK/in13"
+printf 'http://127.0.0.1:18804\ntestuser\ntestpass\nTEST PRO\n5\ny\nhttp://127.0.0.1:18801\n\n' > "$WORK/in13"
 rc=$(run_install home13 "$WORK/in13" "$WORK/out13")
 check "exits 0" "$rc" "0"
 check "the URL list was asked twice" "$(grep -c '^URL(s)' "$WORK/out13")" "2"
@@ -229,7 +242,7 @@ has "the corrected URL authenticates" "$(cat "$WORK/out13")" "1 of 1 authenticat
 echo "== fixing a login re-asks the login, not the device =="
 # 18802 answers but rejects every login, which offers the login fix. The password
 # step asks twice - keep the stored one, then the new one - hence the n before it.
-printf 'http://127.0.0.1:18802\ntestuser\ntestpass\nTEST PRO\n5\ny\nnewuser\nn\nnewpass\nn\ny\n' > "$WORK/in14"
+printf 'http://127.0.0.1:18802\ntestuser\ntestpass\nTEST PRO\n5\ny\nnewuser\nn\nnewpass\nn\ny\n\n' > "$WORK/in14"
 rc=$(run_install home14 "$WORK/in14" "$WORK/out14")
 check "exits 0" "$rc" "0"
 check "the login was asked twice" "$(grep -c '^Username' "$WORK/out14")" "2"
@@ -238,7 +251,7 @@ check "the corrected username is recorded" "$(grep -m1 '^ND_USER=' "$(conf home1
 
 # ------------------------------------------------------ a rejected login ------
 echo "== a rejected login is named, and can be accepted =="
-printf 'http://127.0.0.1:18802\ntestuser\ntestpass\nTEST PRO\n5\nn\ny\n' > "$WORK/in5"
+printf 'http://127.0.0.1:18802\ntestuser\ntestpass\nTEST PRO\n5\nn\ny\n\n' > "$WORK/in5"
 rc=$(run_install home5 "$WORK/in5" "$WORK/out5")
 check "exits 0" "$rc" "0"
 has "rejection reported" "$(cat "$WORK/out5")" "rejected"
@@ -247,13 +260,67 @@ check "config still written" "$([ -f "$(conf home5)" ] && echo yes)" "yes"
 
 # ------------------------- connect-then-silence is told apart from a refusal --
 echo "== a server that accepts and never answers is diagnosed =="
-printf 'http://127.0.0.1:18803\ntestuser\ntestpass\nTEST PRO\n5\nn\ny\n' > "$WORK/in6"
+printf 'http://127.0.0.1:18803\ntestuser\ntestpass\nTEST PRO\n5\nn\ny\n\n' > "$WORK/in6"
 rc=$(run_install home6 "$WORK/in6" "$WORK/out6")
 check "exits 0" "$rc" "0"
 has "diagnosis names the case" "$(cat "$(installed_log home6)")" "the TCP connection opened and the server never replied"
 # A check still in flight when the questions run out has to say so rather than
 # looking like a hang.
 has "an unfinished background check is announced" "$(cat "$WORK/out6")" "the background check has not finished"
+
+# ------------------------------------------- playlist selection & autofill ----
+echo "== Tab autocomplete picks a playlist without spelling the whole name =="
+printf 'http://127.0.0.1:18805\ntestuser\ntestpass\nTEST PRO\n50\ngym m\t\n' > "$WORK/in_pl1"
+rc=$(run_install home_pl1 "$WORK/in_pl1" "$WORK/out_pl1")
+check "exits 0" "$rc" "0"
+check "playlist ID recorded via Tab autocomplete" "$(grep -m1 '^PLAYLIST_ID=' "$(conf home_pl1)")" 'PLAYLIST_ID="pl-gym-mot"'
+check "playlist name recorded verbatim" "$(grep -m1 '^PLAYLIST_NAME=' "$(conf home_pl1)")" 'PLAYLIST_NAME="Gym Motivation - Rock, Metal & Indie"'
+has "large library prompt invites Tab search" "$(cat "$WORK/out_pl1")" "press Tab to autocomplete"
+
+echo "== ambiguous playlist search shows numbered shortlist and picks by number =="
+printf 'http://127.0.0.1:18805\ntestuser\ntestpass\nTEST PRO\n50\ngym\n2\n' > "$WORK/in_pl2"
+rc=$(run_install home_pl2 "$WORK/in_pl2" "$WORK/out_pl2")
+check "exits 0" "$rc" "0"
+has "lists multiple gym matches" "$(cat "$WORK/out_pl2")" "Multiple playlists match"
+check "picked #2 from shortlist" "$(grep -m1 '^PLAYLIST_ID=' "$(conf home_pl2)")" 'PLAYLIST_ID="pl-gym-mot"'
+
+echo "== typo is rejected with fuzzy suggestion that can be picked by number =="
+printf 'http://127.0.0.1:18805\ntestuser\ntestpass\nTEST PRO\n50\ngim motiv\n1\n' > "$WORK/in_pl3"
+rc=$(run_install home_pl3 "$WORK/in_pl3" "$WORK/out_pl3")
+check "exits 0" "$rc" "0"
+has "warns on typo" "$(cat "$WORK/out_pl3")" "no playlist matching"
+has "offers fuzzy suggestion" "$(cat "$WORK/out_pl3")" "Did you mean:"
+check "picks suggested playlist" "$(grep -m1 '^PLAYLIST_ID=' "$(conf home_pl3)")" 'PLAYLIST_ID="pl-gym-mot"'
+
+echo "== playlist name with apostrophe survives config round-trip =="
+printf 'http://127.0.0.1:18801\ntestuser\ntestpass\nTEST PRO\n25\npump\n' > "$WORK/in_pl4"
+rc=$(run_install home_pl4 "$WORK/in_pl4" "$WORK/out_pl4")
+check "exits 0" "$rc" "0"
+check "apostrophe playlist ID recorded" "$(grep -m1 '^PLAYLIST_ID=' "$(conf home_pl4)")" 'PLAYLIST_ID="pl-pump"'
+# shellcheck source=/dev/null
+loaded_name=$( ( . "$(conf home_pl4)"; printf '%s' "$PLAYLIST_NAME" ) )
+check "apostrophe playlist name round-trips" "$loaded_name" "pumpin'"
+
+echo "== updating playlist on existing install auto-updates stale fill script and can reset to random =="
+# Simulate an older installed script that predates playlist support.
+printf '#!/opt/homebrew/bin/bash\n# old version\n' > "$WORK/home_pl4/Library/Application Support/ShokzAutoFill/bin/auto_fill_shokz.sh"
+chmod 755 "$WORK/home_pl4/Library/Application Support/ShokzAutoFill/bin/auto_fill_shokz.sh"
+printf '2\ngym m\t\n' > "$WORK/in_pl5"
+rc=$(run_install_existing home_pl4 "$WORK/in_pl5" "$WORK/out_pl5")
+check "update menu option 2 exits 0" "$rc" "0"
+check "playlist updated to Gym Motivation" "$(grep -m1 '^PLAYLIST_ID=' "$(conf home_pl4)")" 'PLAYLIST_ID="pl-gym-mot"'
+has "stale fill script was refreshed automatically" "$(cat "$WORK/out_pl5")" "updated fill script to latest version"
+if grep -q 'fetch_song_ids' "$WORK/home_pl4/Library/Application Support/ShokzAutoFill/bin/auto_fill_shokz.sh"; then
+    ok "installed fill script now contains playlist support"
+else
+    bad "installed fill script was not updated"
+fi
+# Now switch back to all songs (random).
+printf '2\nrandom\n' > "$WORK/in_pl6"
+rc=$(run_install_existing home_pl4 "$WORK/in_pl6" "$WORK/out_pl6")
+check "switching back to random exits 0" "$rc" "0"
+check "PLAYLIST_ID cleared" "$(grep -m1 '^PLAYLIST_ID=' "$(conf home_pl4)")" 'PLAYLIST_ID=""'
+check "PLAYLIST_NAME cleared" "$(grep -m1 '^PLAYLIST_NAME=' "$(conf home_pl4)")" 'PLAYLIST_NAME=""'
 
 # ------------------------------------------------ the fill script's lock -------
 # Covered here rather than in run.sh's own scenarios because it needs no mounted
@@ -264,6 +331,14 @@ if bash "$TESTS/lock.sh" > "$WORK/lock-out" 2>&1; then
 else
     bad "one fill at a time - tests/lock.sh reported:"
     sed 's/^/        /' "$WORK/lock-out"
+fi
+
+echo "== the fill script track selection (random + playlist + fallback) =="
+if bash "$TESTS/fill.sh" > "$WORK/fill-out" 2>&1; then
+    ok "track selection (tests/fill.sh)"
+else
+    bad "track selection - tests/fill.sh reported:"
+    sed 's/^/        /' "$WORK/fill-out"
 fi
 
 # ------------------------------------------------------------------ summary ---

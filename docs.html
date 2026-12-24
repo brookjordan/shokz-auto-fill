@@ -243,8 +243,9 @@
     <div class="hero" id="overview">
       <h1>Fills the player <span class="grad">when you plug it in</span></h1>
       <p class="lede">
-        Plug in a Shokz, or any USB-storage player, and it gets a fresh random set of
-        songs from Navidrome. The two newest lists stay, older ones are pruned, and the
+        Plug in a Shokz, or any USB-storage player, and it gets a fresh set of songs
+        from Navidrome (either random tracks from your whole library or a shuffled slice
+        of a chosen playlist). The two newest lists stay, older ones are pruned, and the
         device ejects itself when the download finishes.
       </p>
       <div class="pills">
@@ -287,13 +288,15 @@ prompt is one <code>&lt;</code> away from being fixed.</td></tr>
 already entered.</td></tr>
             <tr><td><strong>Device</strong></td><td>The volume name, i.e. the folder under <code>/Volumes</code>. Mounted volumes are listed with numbers so you can just pick one.</td></tr>
             <tr><td><strong>Songs per fill</strong></td><td>Default 50. Validated as a positive whole number.</td></tr>
+            <tr><td><strong>Playlist / source</strong></td><td>All songs (random), or a Navidrome playlist fetched from the server. Supports Tab autocomplete, substring filtering, numbered shortlists, and typo suggestions so you never have to spell a playlist name from memory. Enter <code>0</code> or <code>random</code> to draw from the whole library.</td></tr>
           </tbody>
         </table>
       </div>
 
-      <p>Every configured URL is checked in the background, and each one is reported once the
-        questions are done. Nothing is written unless you continue. If the check has not finished by
-        then, the installer says so and waits for it rather than going quiet.</p>
+      <p>Every configured URL is checked in the background (and the playlist list is fetched from
+        the first working URL), and each verdict is reported before the playlist picker opens.
+        Nothing is written unless you continue. If the check has not finished by then, the
+        installer says so and waits for it rather than going quiet.</p>
       <div class="codewrap"><button class="copy" type="button">Copy</button><pre><code>--- Checking every configured URL ---
   the background check has not finished; waiting for it
   no answer : http://navidrome.local:4533
@@ -323,7 +326,7 @@ already entered.</td></tr>
         <div class="arrow">→</div>
         <div class="step"><div class="n">02</div><div class="h">Find the server</div><div class="d">Probes each configured URL in order; first reachable one wins.</div></div>
         <div class="arrow">→</div>
-        <div class="step"><div class="n">03</div><div class="h">Pick songs</div><div class="d"><code>getRandomSongs</code> for <code>SONG_COUNT</code> tracks.</div></div>
+        <div class="step"><div class="n">03</div><div class="h">Pick songs</div><div class="d"><code>getRandomSongs</code> for the whole library, or <code>getPlaylist</code> shuffled and capped to <code>SONG_COUNT</code>.</div></div>
         <div class="arrow">→</div>
         <div class="step"><div class="n">04</div><div class="h">Download</div><div class="d">New numbered folder in <code>auto-list/</code>, files prefixed <code>0001 - …</code>.</div></div>
         <div class="arrow">→</div>
@@ -357,27 +360,31 @@ Current settings:
   device     : MY_PLAYER
   url(s)     : http://navidrome.local:4533 https://music.example.com
   login      : youruser   password: stored
+  source     : all songs (random)
   songs/fill : 50
 
 What would you like to update?  (one number, several separated by spaces, or 'a')
   1) song count          (now 50)
-  2) Navidrome URL(s)
-  3) device              (now MY_PLAYER)
-  4) login               (now youruser)
-  5) reinstall script + LaunchAgent, and re-request volume permission
+  2) playlist / source   (now all songs (random))
+  3) Navidrome URL(s)
+  4) device              (now MY_PLAYER)
+  5) login               (now youruser)
+  6) reinstall script + LaunchAgent, and re-request volume permission
   a) all of the above
   q) quit without changing anything
 Choice [a]:</code></pre></div>
 
-      <p>Enter one number, several (<code>1 3</code>), <code>a</code> for everything, or <code>q</code>
+      <p>Enter one number, several (<code>1 2</code>), <code>a</code> for everything, or <code>q</code>
         to leave things alone.</p>
 
       <div class="callout">
         <p class="t">Settings changes take effect immediately</p>
         <p>The script and the agent read the config <em>at run time</em>, so a settings change takes effect
-          on the next fill with no reload. The server is only checked again if you changed the URL
-          or the login. Option 5 reinstalls the script and agent themselves, which is what you want
-          when re-requesting the volume permission. A first run does all of it.</p>
+          on the next fill with no reload. If you pulled a newer version of the repo, the installer
+          also detects an out-of-date installed fill script and refreshes it automatically without
+          disturbing your volume permission grant. The server is only re-checked if you changed the
+          URL or the login. Option 6 reinstalls the script and agent themselves, which is what you
+          want when re-requesting the volume permission. A first run does all of it.</p>
       </div>
     </section>
 
@@ -394,7 +401,8 @@ Choice [a]:</code></pre></div>
             <tr><td><code>DEVICE_NAME</code></td><td>The player's volume name, i.e. the folder under <code>/Volumes</code>.</td></tr>
             <tr><td><code>ND_URLS</code></td><td>Space-separated Navidrome base URLs, tried in order until one answers.</td></tr>
             <tr><td><code>ND_USER</code> / <code>ND_PASS</code></td><td>Navidrome login. Sent as a Subsonic token, never as the raw password.</td></tr>
-            <tr><td><code>SONG_COUNT</code></td><td>Songs downloaded per fill.</td></tr>
+            <tr><td><code>SONG_COUNT</code></td><td>Songs downloaded per fill (caps shuffled playlist fills too).</td></tr>
+            <tr><td><code>PLAYLIST_ID</code> / <code>PLAYLIST_NAME</code></td><td>Optional Navidrome playlist source. Leave both empty for random songs from the whole library; <code>PLAYLIST_ID</code> is primary and <code>PLAYLIST_NAME</code> acts as a readable label and fallback lookup.</td></tr>
             <tr><td><code>CONNECT_TIMEOUT</code></td><td>Per-request network timeout, seconds.</td></tr>
           </tbody>
         </table>
@@ -507,7 +515,7 @@ Publishing &lt;TCCDEvent: type=Create, service=kTCCServiceSystemPolicyRemovableV
         <p>The grant does not apply to the new path, and fills fail exactly as before. Two ways to
           handle it:</p>
         <ul>
-          <li><strong>Re-run <code>install.command</code></strong> after upgrading bash, by choosing option 5. It repeats
+          <li><strong>Re-run <code>install.command</code></strong> after upgrading bash, by choosing option 6. It repeats
             the permission probe, so the prompt returns and the grant is re-created. <em>Default advice.</em></li>
           <li><strong>Pin bash</strong> so the path never moves: <code>brew pin bash</code>. Durable, but you
             stop receiving bash updates.</li>

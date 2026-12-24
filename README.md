@@ -1,8 +1,9 @@
 # shokz-auto-fill
 
 When a Shokz player, or any USB-storage player, is plugged in, this downloads a fresh
-random set of songs from [Navidrome](https://www.navidrome.org/) onto it, keeps
-the two newest lists, and ejects the device.
+set of songs from [Navidrome](https://www.navidrome.org/) onto it (either random songs
+from the whole library or a shuffled slice of a chosen playlist), keeps the two newest
+lists, and ejects the device.
 
 The fill itself is a shell script. What makes it more than `cp` and a plist is a macOS
 rule that stops a background job writing to a removable volume, and the permission the
@@ -41,16 +42,18 @@ run in the background while you answer the rest.
 | **Password** | Not echoed. Pressing Enter keeps a password you already entered. |
 | **Device** | The volume name, i.e. the folder under `/Volumes`. Currently mounted volumes are listed with numbers, so you can pick one. |
 | **Songs per fill** | Default 50. |
+| **Music source (playlist)** | All songs (random), or a Navidrome playlist fetched from the server. Supports Tab autocomplete, substring filtering, numbered shortlists, and typo suggestions so you do not have to spell a playlist name from memory. Enter `0` or `random` to draw from the whole library. |
 
 As soon as the login is in, **every URL is checked against the server in the
-background** while the device and song-count questions are asked. Nothing is written
-unless you continue.
+background** (and the playlist list is fetched from the first working URL) while the
+device and song-count questions are asked. Nothing is written unless you continue.
 
-It then reports each URL as reachable + authenticated, reachable but rejected, or
-unreachable, and offers to go back and fix the login or the URL list. Only the answer
-that was wrong is asked for again: fixing a URL does not repeat the login, and neither
-repeats the device or the song count. If the check has not finished by the time the
-questions run out, it says so and waits for it rather than going quiet.
+It reports each URL as reachable + authenticated, reachable but rejected, or
+unreachable, and offers to go back and fix the login or the URL list before opening the
+playlist picker. Only the answer that was wrong is asked for again: fixing a URL does
+not repeat the login, and neither repeats the device or the song count. If the check has
+not finished by the time the questions run out, it says so and waits for it rather than
+going quiet.
 
 It then requests removable-volume permission, which macOS shows as a dialog. Click
 Allow. See below for why this step exists.
@@ -70,26 +73,31 @@ Current settings:
   device     : MY_PLAYER
   url(s)     : http://navidrome.local:4533 https://music.example.com
   login      : youruser   password: stored
+  source     : all songs (random)
   songs/fill : 50
 
 What would you like to update?  (one number, several separated by spaces, or 'a')
   1) song count          (now 50)
-  2) Navidrome URL(s)
-  3) device              (now MY_PLAYER)
-  4) login               (now youruser)
-  5) reinstall script + LaunchAgent, and re-request volume permission
+  2) playlist / source   (now all songs (random))
+  3) Navidrome URL(s)
+  4) device              (now MY_PLAYER)
+  5) login               (now youruser)
+  6) reinstall script + LaunchAgent, and re-request volume permission
   a) all of the above
   q) quit without changing anything
 ```
 
-Enter one number, or several such as `1 3`, or `a` for everything, or `q` to leave
+Enter one number, or several such as `1 2`, or `a` for everything, or `q` to leave
 things alone.
 
 Because the script and the agent read the config at run time, a settings change takes
-effect on the very next fill with no reload. The server is only checked again if you
-changed the URL or the login.
+effect on the very next fill with no reload. If you pulled a newer version of the repo,
+the installer also detects when the installed fill script differs from `./bin/auto_fill_shokz.sh`
+and refreshes it automatically while preserving the existing LaunchAgent and volume
+permission grant. The server is only re-checked if you changed the URL or the login (or
+queried once for the playlist list if you updated the playlist).
 
-Choose **5** when you want to reinstall the script and the agent themselves, for
+Choose **6** when you want to reinstall the script and the agent themselves, for
 example to re-request the removable-volume permission after a Homebrew `bash`
 upgrade, which the caveat further down covers. On a first run the installer does
 everything automatically.
@@ -148,6 +156,13 @@ tail -f /tmp/shokz-auto-fill.log
 - On success the device is ejected with `diskutil eject`. Unplug it and listen.
 - **Only the two newest lists are kept**; older numbered folders are deleted.
   Set `SONG_COUNT` in the config to change the size of each list.
+- **Playlist mode shuffles and caps at `SONG_COUNT`.** When `PLAYLIST_ID` (or
+  `PLAYLIST_NAME`) is configured, the fill script loads the playlist, shuffles its
+  tracks, and downloads up to `SONG_COUNT` tracks (or the whole playlist if it is
+  smaller). Both the ID and display name are stored: the ID survives renames and
+  punctuation, and the name acts as a case-insensitive fallback lookup if the playlist
+  is recreated. If the configured playlist is missing or empty, the fill aborts without
+  deleting existing music.
 - A run is guarded by a lock file at `/tmp/shokz-auto-fill.state`, taken with
   `set -o noclobber` so the test and the create are one step: two `/Volumes` events
   arriving together cannot both fill. The lock records the pid holding it, and only
@@ -229,23 +244,33 @@ step that the logs did not identify, so it is deliberately not wired to CI until
 understood. It passes here, and it is the only thing covering the installer's behaviour.
 
 ```sh
-bash tests/run.sh      # the installer, end to end; runs tests/lock.sh too
+bash tests/run.sh      # the installer, end to end; runs tests/lock.sh and tests/fill.sh too
 bash tests/lock.sh     # the fill script's lock, on its own
-shellcheck -S warning install.command uninstall.command lib/common.sh bin/auto_fill_shokz.sh tests/run.sh tests/lock.sh
+bash tests/fill.sh     # random + playlist track selection and fallbacks, on its own
+shellcheck -S warning install.command uninstall.command lib/common.sh bin/auto_fill_shokz.sh tests/run.sh tests/lock.sh tests/fill.sh
 ```
 
 `tests/run.sh` drives `install.command` end to end against fake Navidrome servers and a
 stub `launchctl`. It covers the defects that have shipped here: a device name
 containing a space being split into two menu entries, exhausted input making the
-question loop spin forever, and prompt input — a pasted URL being swallowed and
-cancelling the run, and arrow-key bytes being stored inside the value. Every run is
-bounded by a timeout, so a prompt loop fails the test rather than hanging it.
+question loop spin forever, prompt input issues (a pasted URL being swallowed and
+cancelling the run, and arrow-key bytes being stored inside the value), along with
+playlist Tab autocomplete, ambiguous search shortlists, fuzzy typo suggestions,
+apostrophe-safe config quoting, updating an existing install, and auto-refreshing a
+stale fill script. Every run is bounded by a timeout, so a prompt loop fails the test
+rather than hanging it.
 
 `tests/lock.sh` extracts the lock block out of `bin/auto_fill_shokz.sh` and drives it,
 so the test cannot drift from what ships. It covers the overlap that shipped: the lock
 was tested with `[ -f ]` and then created with `touch`, so two `/Volumes` events
 arriving together both got through, and each run cleared the lock on exit whether or
 not it owned it.
+
+`tests/fill.sh` extracts the track-selection block out of `bin/auto_fill_shokz.sh` and
+drives it against `tests/fake-subsonic.py`, covering whole-library random fills,
+playlist fills by ID capped to `SONG_COUNT`, playlists smaller than `SONG_COUNT`,
+stale-ID name fallback via `getPlaylists.view`, and safe aborts for missing or empty
+playlists.
 
 The tests never touch the real launchd domain. `HOME` is a throwaway directory and the
 stub `launchctl` is first on `PATH`, which is the lesson from a test that once unloaded a

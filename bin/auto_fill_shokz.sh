@@ -1,8 +1,9 @@
 #!/opt/homebrew/bin/bash
 #
-# Shokz auto-fill: when the player mounts, download a fresh random set of songs
-# from Navidrome, write it as a numbered folder in <device>/auto-list, keep the
-# two newest lists, and eject the device.
+# Shokz auto-fill: when the player mounts, download a fresh set of songs from
+# Navidrome (random songs from the whole library, or a shuffled slice of a
+# configured playlist), write it as a numbered folder in <device>/auto-list,
+# keep the two newest lists, and eject the device.
 #
 # WHY THIS RUNS UNDER A NON-PLATFORM SHELL
 #   macOS gates removable volumes behind TCC service
@@ -36,6 +37,8 @@ fi
 : "${ND_PASS:?ND_PASS must be set in $CONFIG}"
 SONG_COUNT="${SONG_COUNT:-50}"
 CONNECT_TIMEOUT="${CONNECT_TIMEOUT:-8}"
+PLAYLIST_ID="${PLAYLIST_ID:-}"
+PLAYLIST_NAME="${PLAYLIST_NAME:-}"
 
 TARGET="/Volumes/$DEVICE_NAME"
 STATE_FILE="/tmp/shokz-auto-fill.state"
@@ -154,25 +157,136 @@ done
 
 echo "Using Navidrome via ${ND_LABEL}"
 
-make_auth
-echo "Fetching ${SONG_COUNT} random songs from Navidrome..."
-JSON_RESPONSE=$(curl -sS --connect-timeout "$CONNECT_TIMEOUT" -m 60 \
-    "${ND_URL}/rest/getRandomSongs.view?u=${ND_USER}&t=${TOKEN}&s=${SALT}&v=1.12.0&c=bash&f=json&size=${SONG_COUNT}")
-curl_rc=$?
-if [ $curl_rc -ne 0 ]; then
-    abort "getRandomSongs curl failed (rc=${curl_rc}) against ${ND_LABEL}."
-fi
+# ---------------------------------------------------------- track selection ---
+# Extracted as standalone functions so tests/fill.sh can exercise both random
+# and playlist modes without a mounted removable volume.
 
-API_STATUS=$(echo "$JSON_RESPONSE" | jq -r '.["subsonic-response"].status // empty')
-if [ "$API_STATUS" != "ok" ]; then
-    API_ERR=$(echo "$JSON_RESPONSE" | jq -r '.["subsonic-response"].error.message // "unknown"')
-    abort "getRandomSongs failed on ${ND_LABEL}: status=${API_STATUS:-missing} (${API_ERR})."
-fi
+url_encode() {
+    jq -rn --arg v "$1" '$v | @uri'
+}
 
-SONG_IDS=$(echo "$JSON_RESPONSE" | jq -r '.["subsonic-response"].randomSongs.song[]?.id // empty')
-SONG_ID_COUNT=$(echo "$SONG_IDS" | grep -c . || true)
+# Portable Fisher-Yates shuffle that works with macOS BSD awk (no GNU shuf).
+shuffle_lines() {
+    local seed
+    seed="${RANDOM:-0}$(date +%s)$$"
+    awk -v seed="$seed" '
+        BEGIN { srand(seed + 0); n = 0 }
+        NF { lines[++n] = $0 }
+        END {
+            for (i = n; i > 1; i--) {
+                j = int(rand() * i) + 1
+                tmp = lines[i]; lines[i] = lines[j]; lines[j] = tmp
+            }
+            for (i = 1; i <= n; i++) print lines[i]
+        }
+    '
+}
+
+# Look up a playlist ID by case-insensitive exact name via getPlaylists.view.
+resolve_playlist_id_by_name() {
+    local want="$1" resp status id
+    make_auth
+    resp=$(curl -sS --connect-timeout "$CONNECT_TIMEOUT" -m 60 \
+        "${ND_URL}/rest/getPlaylists.view?u=${ND_USER}&t=${TOKEN}&s=${SALT}&v=1.12.0&c=bash&f=json") || return 1
+    status=$(printf '%s' "$resp" | jq -r '.["subsonic-response"].status // empty' 2>/dev/null)
+    [ "$status" = "ok" ] || return 1
+    id=$(printf '%s' "$resp" | jq -r --arg want "$want" '
+        first(.["subsonic-response"].playlists.playlist[]?
+              | select(((.name // "") | ascii_downcase) == ($want | ascii_downcase))
+              | .id) // empty
+    ' 2>/dev/null)
+    [ -n "$id" ] || return 1
+    printf '%s' "$id"
+}
+
+# Populate SONG_IDS from either the configured playlist (shuffled, capped to
+# SONG_COUNT) or the whole library (getRandomSongs.view). Calls abort() on
+# unrecoverable failure.
+fetch_song_ids() {
+    local json_response curl_rc api_status api_err pid enc_pid resolved pl_label all_ids total_in_pl
+
+    if [ -z "$PLAYLIST_ID" ] && [ -z "$PLAYLIST_NAME" ]; then
+        make_auth
+        echo "Fetching ${SONG_COUNT} random songs from Navidrome..."
+        json_response=$(curl -sS --connect-timeout "$CONNECT_TIMEOUT" -m 60 \
+            "${ND_URL}/rest/getRandomSongs.view?u=${ND_USER}&t=${TOKEN}&s=${SALT}&v=1.12.0&c=bash&f=json&size=${SONG_COUNT}")
+        curl_rc=$?
+        if [ $curl_rc -ne 0 ]; then
+            abort "getRandomSongs curl failed (rc=${curl_rc}) against ${ND_LABEL}."
+        fi
+        api_status=$(printf '%s' "$json_response" | jq -r '.["subsonic-response"].status // empty')
+        if [ "$api_status" != "ok" ]; then
+            api_err=$(printf '%s' "$json_response" | jq -r '.["subsonic-response"].error.message // "unknown"')
+            abort "getRandomSongs failed on ${ND_LABEL}: status=${api_status:-missing} (${api_err})."
+        fi
+        SONG_IDS=$(printf '%s' "$json_response" | jq -r '.["subsonic-response"].randomSongs.song[]?.id // empty')
+        return 0
+    fi
+
+    pl_label="${PLAYLIST_NAME:-$PLAYLIST_ID}"
+    pid="$PLAYLIST_ID"
+    json_response=""
+    api_status=""
+
+    if [ -n "$pid" ]; then
+        make_auth
+        enc_pid=$(url_encode "$pid")
+        echo "Fetching playlist '${pl_label}' (id=${pid}) from Navidrome..."
+        json_response=$(curl -sS --connect-timeout "$CONNECT_TIMEOUT" -m 60 \
+            "${ND_URL}/rest/getPlaylist.view?id=${enc_pid}&u=${ND_USER}&t=${TOKEN}&s=${SALT}&v=1.12.0&c=bash&f=json")
+        curl_rc=$?
+        if [ $curl_rc -ne 0 ]; then
+            abort "getPlaylist curl failed (rc=${curl_rc}) against ${ND_LABEL}."
+        fi
+        api_status=$(printf '%s' "$json_response" | jq -r '.["subsonic-response"].status // empty')
+    fi
+
+    # Fallback: resolve by playlist name if PLAYLIST_ID was unset or stale (e.g.
+    # playlist was recreated with the same name).
+    if [ "$api_status" != "ok" ] && [ -n "$PLAYLIST_NAME" ]; then
+        if [ -n "$pid" ]; then
+            echo "Playlist id=${pid} unavailable; looking up '${PLAYLIST_NAME}' by name..."
+        else
+            echo "Looking up playlist '${PLAYLIST_NAME}' by name..."
+        fi
+        resolved=$(resolve_playlist_id_by_name "$PLAYLIST_NAME") || resolved=""
+        if [ -z "$resolved" ]; then
+            abort "Playlist '${PLAYLIST_NAME}' was not found on ${ND_LABEL}. Leaving existing music untouched."
+        fi
+        pid="$resolved"
+        make_auth
+        enc_pid=$(url_encode "$pid")
+        json_response=$(curl -sS --connect-timeout "$CONNECT_TIMEOUT" -m 60 \
+            "${ND_URL}/rest/getPlaylist.view?id=${enc_pid}&u=${ND_USER}&t=${TOKEN}&s=${SALT}&v=1.12.0&c=bash&f=json")
+        curl_rc=$?
+        if [ $curl_rc -ne 0 ]; then
+            abort "getPlaylist curl failed (rc=${curl_rc}) against ${ND_LABEL}."
+        fi
+        api_status=$(printf '%s' "$json_response" | jq -r '.["subsonic-response"].status // empty')
+    fi
+
+    if [ "$api_status" != "ok" ]; then
+        api_err=$(printf '%s' "$json_response" | jq -r '.["subsonic-response"].error.message // "unknown"')
+        abort "getPlaylist failed for '${pl_label}' on ${ND_LABEL}: status=${api_status:-missing} (${api_err})."
+    fi
+
+    all_ids=$(printf '%s' "$json_response" | jq -r '.["subsonic-response"].playlist.entry[]?.id // empty')
+    total_in_pl=$(printf '%s\n' "$all_ids" | grep -c . || true)
+    if [ "$total_in_pl" -eq 0 ]; then
+        abort "Playlist '${pl_label}' contains zero songs on ${ND_LABEL}. Refusing to create an empty auto-list folder."
+    fi
+
+    SONG_IDS=$(printf '%s\n' "$all_ids" | shuffle_lines | head -n "$SONG_COUNT")
+    echo "Playlist '${pl_label}' has ${total_in_pl} song(s); selected up to ${SONG_COUNT} shuffled."
+    return 0
+}
+# ------------------------------------------------------ end track selection ---
+
+SONG_IDS=""
+fetch_song_ids
+SONG_ID_COUNT=$(printf '%s\n' "$SONG_IDS" | grep -c . || true)
 if [ "$SONG_ID_COUNT" -eq 0 ]; then
-    abort "getRandomSongs returned zero songs from ${ND_LABEL}. Refusing to create an empty auto-list folder."
+    abort "Navidrome returned zero songs from ${ND_LABEL}. Refusing to create an empty auto-list folder."
 fi
 
 echo "Got ${SONG_ID_COUNT} song id(s)."

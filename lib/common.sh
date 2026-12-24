@@ -28,6 +28,11 @@ say()  { printf '%s\n' "$*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
 die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
+# Escape a value for safe double-quoted assignment in a sourced shell config.
+sh_escape_dq() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\$/\\$/g' -e 's/`/\\`/g'
+}
+
 is_platform_binary() { codesign -dvvv "$1" 2>&1 | grep -qi "Platform identifier"; }
 
 ensure_non_platform_shell() {
@@ -302,6 +307,46 @@ diag_url() {
     printf '%s' "$st"
 }
 
+# Fetch playlists from an authenticated Navidrome URL and write a sorted TSV
+# (<id>\t<songCount>\t<name>) atomically to <out_tsv>. Returns 0 on Subsonic ok.
+fetch_playlists() {
+    local url="$1" user="$2" pass="$3" timeout="${4:-8}" out_tsv="$5"
+    local salt token body tmp st count
+    salt=$(LC_ALL=C tr -dc 'a-zA-Z0-9' </dev/urandom | head -c 8)
+    token=$(printf '%s' "${pass}${salt}" | md5)
+    body=$(mktemp 2>/dev/null) || return 1
+    tmp=$(mktemp "${out_tsv}.XXXXXX" 2>/dev/null) || { rm -f "$body"; return 1; }
+
+    if ! curl -sS --connect-timeout "$timeout" --max-time "$((timeout * 2))" \
+        -o "$body" \
+        "${url%/}/rest/getPlaylists.view?u=${user}&t=${token}&s=${salt}&v=1.12.0&c=installer&f=json" 2>/dev/null; then
+        rm -f "$body" "$tmp"
+        return 1
+    fi
+
+    st=$(jq -r '.["subsonic-response"].status // empty' < "$body" 2>/dev/null)
+    if [ "$st" != "ok" ]; then
+        rm -f "$body" "$tmp"
+        return 1
+    fi
+
+    jq -r '
+        .["subsonic-response"].playlists.playlist[]?
+        | [
+            (.id // "" | tostring),
+            ((.songCount // 0) | tostring),
+            ((.name // "") | gsub("[\t\r\n]+"; " "))
+          ]
+        | @tsv
+    ' < "$body" 2>/dev/null | LC_ALL=C sort -f -t $'\t' -k3,3 > "$tmp"
+    rm -f "$body"
+
+    mv "$tmp" "$out_tsv"
+    count=$(wc -l < "$out_tsv" 2>/dev/null | tr -d ' ')
+    log "  playlists loaded : ${count:-0} from ${url%/}"
+    return 0
+}
+
 log_env() {
     log ""
     log "--- environment ---"
@@ -342,6 +387,7 @@ _restore_output() {
     # Let the caller stop any background work it started, so leaving does not sit
     # waiting for a network check to time out.
     if command -v stop_checks >/dev/null 2>&1; then stop_checks; fi
+    if command -v cleanup_playlists_cache >/dev/null 2>&1; then cleanup_playlists_cache; fi
     stty icanon echo isig 2>/dev/null || true
     exec 1>&3 2>&4 2>/dev/null || true
     exec 3>&- 4>&- 2>/dev/null || true
@@ -416,7 +462,8 @@ _tty_wait_byte() {
 
 # Read one line into REPLY_LINE. Returns 0 for a line, 1 for back, 3 for forward,
 # 2 for cancel or no more input.
-#   $1 prompt, $2 = 1 to keep the answer off the screen
+#   $1 prompt, $2 = 1 to keep the answer off the screen,
+#   $3 optional Tab-completion callback function name.
 #
 # `seq` carries the escape-sequence state between keystrokes:
 #   0  ordinary
@@ -426,7 +473,7 @@ _tty_wait_byte() {
 # a stray byte behind, and a bracketed paste is stepped over marker by marker while
 # the text between the markers is read as ordinary characters.
 _read_line_bytes() {
-    local prompt="$1" quiet="${2:-0}" buf="" ch seq=0
+    local prompt="$1" quiet="${2:-0}" completer="${3:-}" buf="" ch seq=0
 
     printf '%s: ' "$prompt" >&2
     _tty_wait_key
@@ -481,6 +528,21 @@ _read_line_bytes() {
             esac
         fi
 
+        if [ "$ch" = $'\t' ] && [ -n "$completer" ] && [ "$quiet" != 1 ]; then
+            COMPLETE_BUF="$buf"
+            COMPLETE_REDRAW=0
+            _end_read
+            "$completer" "$buf"
+            buf="$COMPLETE_BUF"
+            if [ "$COMPLETE_REDRAW" = 1 ]; then
+                printf '\r\033[K%s: %s' "$prompt" "$buf" >&2
+            elif [ "$COMPLETE_REDRAW" = 2 ]; then
+                printf '%s: %s' "$prompt" "$buf" >&2
+            fi
+            _tty_wait_key
+            continue
+        fi
+
         case "$ch" in
             $'\r') break ;;
             $'\177'|$'\010')
@@ -508,11 +570,12 @@ _read_line_bytes() {
 }
 
 # Prompt with the brackets supplied by the caller, e.g. "URL(s) [old]".
+# Optional $3 is a Tab-completion callback function name.
 # Returns 0 for a value, 1 for back, 2 for cancel, 3 for forward.
 read_step_raw() {
-    local prompt="$1" default="${2:-}" rc line
+    local prompt="$1" default="${2:-}" completer="${3:-}" rc line
     STEP_VALUE=""
-    _read_line_bytes "$prompt" 0; rc=$?
+    _read_line_bytes "$prompt" 0 "$completer"; rc=$?
     [ "$rc" -eq 0 ] || return "$rc"
     line="$REPLY_LINE"
     case "$line" in
@@ -522,6 +585,327 @@ read_step_raw() {
     STEP_VALUE="$(sanitize_answer "$line")"
     [ -n "$STEP_VALUE" ] || STEP_VALUE="$default"
     return 0
+}
+
+# ------------------------------------------------------- playlist picker -----
+# Interactive playlist selector with Tab autocomplete, live substring filtering,
+# numbered shortlists, and typo suggestions. Works in macOS /bin/bash 3.2 and
+# over pipes in automated tests.
+
+CHOSEN_PLAYLIST_ID=""
+CHOSEN_PLAYLIST_NAME=""
+# shellcheck disable=SC2034  # part of this library's interface; read by callers
+CHOSEN_PLAYLIST_COUNT=""
+_PL_TSV=""
+_PL_TOTAL=0
+_PL_SHOWN=()
+
+# Query _PL_TSV for case-insensitive matches. Emits lines:
+#   EXACT\t<lineno>\t<id>\t<count>\t<name>
+#   LCP\t<longest-common-prefix-of-prefix-matches>
+#   MATCH\t<lineno>\t<id>\t<count>\t<name>
+_playlist_search() {
+    local query="$1" mode="${2:-sub}"
+    awk -F '\t' -v q_raw="$query" -v mode="$mode" '
+        function min(a, b) { return a < b ? a : b }
+        BEGIN {
+            q = tolower(q_raw)
+            qlen = length(q)
+            n_match = 0
+            n_pref = 0
+            lcp = ""
+            exact = 0
+            if (mode == "fuzzy") {
+                ntok = split(q, toks, /[^a-z0-9]+/)
+            }
+        }
+        {
+            name = $3
+            lname = tolower(name)
+            if (mode == "all") {
+                n_match++
+                m_line[n_match] = NR
+                m_id[n_match] = $1
+                m_cnt[n_match] = $2
+                m_name[n_match] = name
+                next
+            }
+            if (mode == "fuzzy") {
+                score = 0
+                for (t = 1; t <= ntok; t++) {
+                    if (length(toks[t]) >= 3 && index(lname, toks[t]) > 0) score += 2
+                }
+                if (score == 0 && qlen >= 3) {
+                    # Ordered character subsequence match for mild typos
+                    pos = 1
+                    hits = 0
+                    for (c = 1; c <= qlen; c++) {
+                        ch = substr(q, c, 1)
+                        if (ch == " ") continue
+                        idx = index(substr(lname, pos), ch)
+                        if (idx > 0) { pos += idx; hits++ }
+                    }
+                    nonsp = q; gsub(/ /, "", nonsp)
+                    if (length(nonsp) >= 3 && hits >= length(nonsp) - 1) score = 1
+                }
+                if (score > 0) {
+                    n_match++
+                    m_line[n_match] = NR
+                    m_id[n_match] = $1
+                    m_cnt[n_match] = $2
+                    m_name[n_match] = name
+                    m_score[n_match] = score
+                }
+                next
+            }
+            if (qlen == 0 || index(lname, q) > 0) {
+                n_match++
+                m_line[n_match] = NR
+                m_id[n_match] = $1
+                m_cnt[n_match] = $2
+                m_name[n_match] = name
+                if (lname == q) exact = n_match
+                if (qlen > 0 && substr(lname, 1, qlen) == q) {
+                    n_pref++
+                    if (n_pref == 1) {
+                        lcp = name
+                    } else {
+                        lim = min(length(lcp), length(name))
+                        k = 0
+                        while (k < lim && tolower(substr(lcp, k + 1, 1)) == substr(lname, k + 1, 1)) k++
+                        lcp = substr(lcp, 1, k)
+                    }
+                }
+            }
+        }
+        END {
+            if (exact > 0) {
+                printf "EXACT\t%d\t%s\t%s\t%s\n", m_line[exact], m_id[exact], m_cnt[exact], m_name[exact]
+            }
+            if (n_pref > 0 && length(lcp) > qlen) {
+                printf "LCP\t%s\n", lcp
+            }
+            if (mode == "fuzzy") {
+                # Emit higher-scoring token matches before subsequence matches
+                for (pass = 2; pass >= 1; pass--) {
+                    for (i = 1; i <= n_match; i++) {
+                        if ((pass == 2 && m_score[i] >= 2) || (pass == 1 && m_score[i] < 2)) {
+                            printf "MATCH\t%d\t%s\t%s\t%s\n", m_line[i], m_id[i], m_cnt[i], m_name[i]
+                        }
+                    }
+                }
+            } else {
+                for (i = 1; i <= n_match; i++) {
+                    printf "MATCH\t%d\t%s\t%s\t%s\n", m_line[i], m_id[i], m_cnt[i], m_name[i]
+                }
+            }
+        }
+    ' "$_PL_TSV"
+}
+
+# Print a numbered shortlist from MATCH lines (stdin) and record their line
+# numbers in _PL_SHOWN so the user can pick by number.
+_playlist_show_matches() {
+    local limit="${1:-15}" header="${2:-}"
+    local tag lno _pid cnt name shown=0 total=0
+    _PL_SHOWN=()
+    while IFS=$'\t' read -r tag lno _pid cnt name; do
+        [ "$tag" = "MATCH" ] || continue
+        total=$((total + 1))
+        if [ "$shown" -lt "$limit" ]; then
+            if [ "$shown" -eq 0 ] && [ -n "$header" ]; then
+                printf '%s\n' "$header" >&2
+            fi
+            shown=$((shown + 1))
+            _PL_SHOWN+=("$lno")
+            printf '  %d) %s  (%s songs)\n' "$shown" "$name" "$cnt" >&2
+        fi
+    done
+    if [ "$total" -gt "$limit" ]; then
+        printf '  ... and %d more; type more letters to narrow.\n' "$((total - limit))" >&2
+    fi
+}
+
+# Look up one 1-based line from _PL_TSV into CHOSEN_PLAYLIST_ID / NAME / COUNT.
+_playlist_pick_line() {
+    local want="$1" line
+    line=$(sed -n "${want}p" "$_PL_TSV")
+    [ -n "$line" ] || return 1
+    CHOSEN_PLAYLIST_ID=$(printf '%s' "$line" | cut -f1)
+    CHOSEN_PLAYLIST_COUNT=$(printf '%s' "$line" | cut -f2)
+    CHOSEN_PLAYLIST_NAME=$(printf '%s' "$line" | cut -f3-)
+    return 0
+}
+
+# Tab-completion callback for _read_line_bytes.
+_playlist_tab_complete() {
+    local cur="$1" out lcp="" n=0 only_name="" tag lno _pid _cnt name
+    [ -r "$_PL_TSV" ] && [ "$_PL_TOTAL" -gt 0 ] || return 0
+
+    out=$(_playlist_search "$cur" "sub")
+    while IFS=$'\t' read -r tag lno _pid _cnt name; do
+        case "$tag" in
+            LCP) lcp="$lno" ;;
+            MATCH)
+                n=$((n + 1))
+                [ "$n" -eq 1 ] && only_name="$name"
+                ;;
+        esac
+    done <<< "$out"
+
+    if [ "$n" -eq 1 ]; then
+        COMPLETE_BUF="$only_name"
+        COMPLETE_REDRAW=1
+    elif [ "$n" -gt 1 ]; then
+        if [ -n "$lcp" ]; then
+            COMPLETE_BUF="$lcp"
+        fi
+        printf '\n' >&2
+        _playlist_show_matches 15 "Matching playlists ($n):" <<< "$out"
+        COMPLETE_REDRAW=2
+    else
+        printf '\n  (no playlist matches '\''%s'\'')\n' "$cur" >&2
+        COMPLETE_REDRAW=2
+    fi
+}
+
+# Interactive playlist chooser. Sets CHOSEN_PLAYLIST_ID, CHOSEN_PLAYLIST_NAME,
+# CHOSEN_PLAYLIST_COUNT. Returns 0 picked, 1 back, 2 cancel, 3 forward.
+choose_playlist() {
+    local tsv="$1" cur_id="${2:-}" cur_name="${3:-}" online="${4:-0}"
+    local cur_label prompt rc choice low out exact_lno first_lno n_matches sugg
+    local tag lno _pid _cnt _name idx
+
+    _PL_TSV="$tsv"
+    _PL_SHOWN=()
+    _PL_TOTAL=0
+    # shellcheck disable=SC2034  # read by callers after choose_playlist returns
+    CHOSEN_PLAYLIST_ID="$cur_id"
+    # shellcheck disable=SC2034
+    CHOSEN_PLAYLIST_NAME="$cur_name"
+    # shellcheck disable=SC2034
+    CHOSEN_PLAYLIST_COUNT=""
+
+    if [ "$online" = 1 ] && [ -r "$_PL_TSV" ]; then
+        _PL_TOTAL=$(wc -l < "$_PL_TSV" 2>/dev/null | tr -d ' ')
+    fi
+
+    if [ -n "$cur_name" ]; then
+        cur_label="$cur_name"
+    elif [ -n "$cur_id" ]; then
+        cur_label="playlist $cur_id"
+    else
+        cur_label="All songs (random)"
+    fi
+
+    if [ "$online" = 1 ] && [ "$_PL_TOTAL" -gt 0 ]; then
+        printf 'Loaded %d playlist(s) from Navidrome.\n' "$_PL_TOTAL" >&2
+        if [ "$_PL_TOTAL" -le 15 ]; then
+            printf '  0) All songs (random)\n' >&2
+            out=$(_playlist_search "" "all")
+            _playlist_show_matches 15 "" <<< "$out"
+            printf '\n' >&2
+        else
+            printf 'Type part of a playlist name and press Tab to autocomplete, or Enter to search.\n' >&2
+            printf "Enter 0 or 'random' for all songs, or 'list' to browse.\n\n" >&2
+        fi
+    elif [ "$online" = 1 ]; then
+        printf 'No playlists found on Navidrome. Press Enter for all songs (random).\n\n' >&2
+    else
+        printf 'Server was not reached, so playlists could not be fetched.\n' >&2
+        printf "Press Enter for %s, 'random' for all songs, or type a playlist name.\n\n" "$cur_label" >&2
+    fi
+
+    prompt="Playlist [${cur_label}]"
+    while :; do
+        if [ "$online" = 1 ] && [ "$_PL_TOTAL" -gt 0 ]; then
+            read_step_raw "$prompt" "" "_playlist_tab_complete"; rc=$?
+        else
+            read_step_raw "$prompt" ""; rc=$?
+        fi
+        [ "$rc" -eq 0 ] || return "$rc"
+        choice="$STEP_VALUE"
+
+        if [ -z "$choice" ]; then
+            CHOSEN_PLAYLIST_ID="$cur_id"
+            CHOSEN_PLAYLIST_NAME="$cur_name"
+            return 0
+        fi
+
+        low=$(printf '%s' "$choice" | tr '[:upper:]' '[:lower:]')
+        case "$low" in
+            0|random|all|none|-)
+                CHOSEN_PLAYLIST_ID=""
+                CHOSEN_PLAYLIST_NAME=""
+                return 0 ;;
+            list|\?)
+                if [ "$online" = 1 ] && [ "$_PL_TOTAL" -gt 0 ]; then
+                    out=$(_playlist_search "" "all")
+                    printf '  0) All songs (random)\n' >&2
+                    _playlist_show_matches 25 "Playlists on server (${_PL_TOTAL} total):" <<< "$out"
+                    printf '\n' >&2
+                else
+                    warn "no playlist list available."
+                fi
+                continue ;;
+        esac
+
+        # Pick by number from the currently shown list.
+        case "$choice" in
+            *[!0-9]*) ;;
+            *)
+                idx=$((choice - 1))
+                if [ "$idx" -ge 0 ] && [ "$idx" -lt "${#_PL_SHOWN[@]}" ]; then
+                    _playlist_pick_line "${_PL_SHOWN[$idx]}" && return 0
+                fi
+                if [ "${#_PL_SHOWN[@]}" -eq 0 ]; then
+                    warn "type part of a name (or 'list') first before picking by number."
+                else
+                    warn "there is no playlist numbered $choice in the current list (1..${#_PL_SHOWN[@]})."
+                fi
+                continue ;;
+        esac
+
+        # Offline fallback: accept typed name for name-based lookup at fill time.
+        if [ "$online" != 1 ] || [ "$_PL_TOTAL" -eq 0 ]; then
+            warn "cannot verify '${choice}' offline; the fill script will look it up by name."
+            # shellcheck disable=SC2034
+            CHOSEN_PLAYLIST_ID=""
+            # shellcheck disable=SC2034
+            CHOSEN_PLAYLIST_NAME="$choice"
+            return 0
+        fi
+
+        out=$(_playlist_search "$choice" "sub")
+        exact_lno=""
+        first_lno=""
+        n_matches=0
+        while IFS=$'\t' read -r tag lno _pid _cnt _name; do
+            case "$tag" in
+                EXACT) exact_lno="$lno" ;;
+                MATCH)
+                    n_matches=$((n_matches + 1))
+                    [ "$n_matches" -eq 1 ] && first_lno="$lno"
+                    ;;
+            esac
+        done <<< "$out"
+
+        if [ -n "$exact_lno" ]; then
+            _playlist_pick_line "$exact_lno" && return 0
+        elif [ "$n_matches" -eq 1 ]; then
+            _playlist_pick_line "$first_lno" && return 0
+        elif [ "$n_matches" -gt 1 ]; then
+            _playlist_show_matches 15 "Multiple playlists match '${choice}' ($n_matches):" <<< "$out"
+            printf 'Pick a number from the list above, or type more letters to narrow.\n\n' >&2
+        else
+            warn "no playlist matching '${choice}' was found on Navidrome."
+            sugg=$(_playlist_search "$choice" "fuzzy")
+            if printf '%s\n' "$sugg" | grep -q '^MATCH	'; then
+                _playlist_show_matches 5 "Did you mean:" <<< "$sugg"
+                printf '\n' >&2
+            fi
+        fi
+    done
 }
 
 # Read without echoing, for the password. Only the symbols navigate here: a

@@ -10,8 +10,8 @@
 #   * a LaunchAgent that runs the script whenever /Volumes changes
 #
 # LATER RUNS detect the existing installation and let you update individual
-# settings - song count, Navidrome URL(s), device, login - or reinstall the
-# script and agent. Only what you pick is changed.
+# settings - song count, playlist/source, Navidrome URL(s), device, login - or
+# reinstall the script and agent. Only what you pick is changed.
 #
 # The script and agent read the config at run time, so changing a *setting* needs
 # no reload. Reinstalling the agent is still useful to re-request the
@@ -54,6 +54,8 @@ CUR_URLS=""
 CUR_USER=""
 CUR_PASS=""
 CUR_SONGS="50"
+CUR_PL_ID=""
+CUR_PL_NAME=""
 HAVE_CONFIG=0
 if [ -r "$CONFIG" ]; then
     HAVE_CONFIG=1
@@ -64,7 +66,20 @@ if [ -r "$CONFIG" ]; then
     CUR_USER="${ND_USER:-}"
     CUR_PASS="${ND_PASS:-}"
     CUR_SONGS="${SONG_COUNT:-50}"
+    CUR_PL_ID="${PLAYLIST_ID:-}"
+    CUR_PL_NAME="${PLAYLIST_NAME:-}"
 fi
+
+format_source() {
+    local pid="${1:-}" pname="${2:-}"
+    if [ -n "$pname" ]; then
+        printf 'playlist: %s' "$pname"
+    elif [ -n "$pid" ]; then
+        printf 'playlist id: %s' "$pid"
+    else
+        printf 'all songs (random)'
+    fi
+}
 HAVE_SCRIPT=0; [ -x "$SCRIPT_DEST" ] && HAVE_SCRIPT=1
 HAVE_PLIST=0;  [ -f "$PLIST_DEST" ]  && HAVE_PLIST=1
 AGENT_LOADED=0
@@ -82,9 +97,10 @@ log "agent loaded    : $AGENT_LOADED  ($LABEL)"
 log "=> treated as   : $([ "$INSTALLED" = 1 ] && echo 'existing install (update)' || echo 'fresh install')"
 
 # ---------------------------------------------------- choose what to update
-DO_DEVICE=1; DO_URLS=1; DO_LOGIN=1; DO_SONGS=1; DO_REFRESH=1
+DO_DEVICE=1; DO_URLS=1; DO_LOGIN=1; DO_SONGS=1; DO_PLAYLIST=1; DO_REFRESH=1
 
 if [ "$INSTALLED" = 1 ]; then
+    CUR_SRC_LABEL="$(format_source "$CUR_PL_ID" "$CUR_PL_NAME")"
     say "An existing installation was found."
     say "  config : $([ "$HAVE_CONFIG" = 1 ] && echo "$CONFIG" || echo 'missing')"
     say "  script : $([ "$HAVE_SCRIPT" = 1 ] && echo 'present' || echo 'missing')  ($SCRIPT_DEST)"
@@ -100,14 +116,16 @@ if [ "$INSTALLED" = 1 ]; then
     say "  device     : ${CUR_DEVICE:-<unset>}"
     say "  url(s)     : ${CUR_URLS:-<unset>}"
     say "  login      : ${CUR_USER:-<unset>}   password: $([ -n "$CUR_PASS" ] && echo 'stored' || echo 'MISSING')"
+    say "  source     : ${CUR_SRC_LABEL}"
     say "  songs/fill : ${CUR_SONGS:-50}"
     say ""
     say "What would you like to update?  (one number, several separated by spaces, or 'a')"
     say "  1) song count          (now ${CUR_SONGS:-50})"
-    say "  2) Navidrome URL(s)"
-    say "  3) device              (now ${CUR_DEVICE:-<unset>})"
-    say "  4) login               (now ${CUR_USER:-<unset>})"
-    say "  5) reinstall script + LaunchAgent, and re-request volume permission"
+    say "  2) playlist / source   (now ${CUR_SRC_LABEL})"
+    say "  3) Navidrome URL(s)"
+    say "  4) device              (now ${CUR_DEVICE:-<unset>})"
+    say "  5) login               (now ${CUR_USER:-<unset>})"
+    say "  6) reinstall script + LaunchAgent, and re-request volume permission"
     say "  a) all of the above"
     say "  q) quit without changing anything"
     printf 'Choice [a]: '
@@ -116,23 +134,24 @@ if [ "$INSTALLED" = 1 ]; then
     case "$sel" in
         q|Q|quit|QUIT) say "Nothing changed."; pause_if_double_clicked; exit 0 ;;
     esac
-    DO_DEVICE=0; DO_URLS=0; DO_LOGIN=0; DO_SONGS=0; DO_REFRESH=0
+    DO_DEVICE=0; DO_URLS=0; DO_LOGIN=0; DO_SONGS=0; DO_PLAYLIST=0; DO_REFRESH=0
     case "$sel" in
         a|A|all|ALL|\*)
-            DO_DEVICE=1; DO_URLS=1; DO_LOGIN=1; DO_SONGS=1; DO_REFRESH=1 ;;
+            DO_DEVICE=1; DO_URLS=1; DO_LOGIN=1; DO_SONGS=1; DO_PLAYLIST=1; DO_REFRESH=1 ;;
         *)
             for t in $(printf '%s' "$sel" | tr ',' ' '); do
                 case "$t" in
                     1) DO_SONGS=1 ;;
-                    2) DO_URLS=1 ;;
-                    3) DO_DEVICE=1 ;;
-                    4) DO_LOGIN=1 ;;
-                    5) DO_REFRESH=1 ;;
+                    2) DO_PLAYLIST=1 ;;
+                    3) DO_URLS=1 ;;
+                    4) DO_DEVICE=1 ;;
+                    5) DO_LOGIN=1 ;;
+                    6) DO_REFRESH=1 ;;
                     *) warn "ignoring unrecognised choice: '$t'" ;;
                 esac
             done ;;
     esac
-    if [ $((DO_DEVICE + DO_URLS + DO_LOGIN + DO_SONGS + DO_REFRESH)) -eq 0 ]; then
+    if [ $((DO_DEVICE + DO_URLS + DO_LOGIN + DO_SONGS + DO_PLAYLIST + DO_REFRESH)) -eq 0 ]; then
         say "Nothing selected - no changes made."
         pause_if_double_clicked
         exit 0
@@ -140,12 +159,12 @@ if [ "$INSTALLED" = 1 ]; then
     # Never leave the config without a password.
     if [ -z "$CUR_PASS" ]; then
         warn "no stored password found, so the login will be asked for as well"
+        DO_LOGIN=1
+    fi
     log ""
     log "--- what the user chose to update ---"
     log "selection       : $sel"
-    log "device=$DO_DEVICE urls=$DO_URLS login=$DO_LOGIN songs=$DO_SONGS refresh=$DO_REFRESH"
-        DO_LOGIN=1
-    fi
+    log "device=$DO_DEVICE urls=$DO_URLS login=$DO_LOGIN songs=$DO_SONGS playlist=$DO_PLAYLIST refresh=$DO_REFRESH"
     say ""
 fi
 
@@ -154,13 +173,13 @@ fi
 # each answer lives in its own variable, so stepping back never costs a later answer.
 #
 # The server and the login are asked for first, because once they are known the
-# check they make possible can run in the background while the rest is answered.
+# check (and playlist list fetch) can run in the background while the rest is answered.
 
 say "Escape or Up goes back a question, Down moves forward to one you have already"
 say "answered, and Ctrl-C cancels. Backspace works, and a URL can be pasted."
 say ""
-say "The Navidrome server and login come first, so the connection can be checked"
-say "while the remaining questions are asked."
+say "The Navidrome server and login come first, so the connection and playlist"
+say "list can be fetched while the remaining questions are asked."
 say ""
 
 DEVICE_NAME="$CUR_DEVICE"
@@ -168,13 +187,18 @@ ND_URLS="$CUR_URLS"
 ND_USER="$CUR_USER"
 ND_PASS="$CUR_PASS"
 SONG_COUNT="${CUR_SONGS:-50}"
+PLAYLIST_ID="$CUR_PL_ID"
+PLAYLIST_NAME="$CUR_PL_NAME"
 
+# Keep credentials + device + songs before playlist so URL/login verification
+# and background playlist fetching finish before the playlist picker opens.
 STEPS=()
 [ "$DO_URLS" = 1 ] && STEPS+=("urls")
 [ "$DO_LOGIN" = 1 ] && STEPS+=("username")
 [ "$DO_LOGIN" = 1 ] && STEPS+=("password")
 [ "$DO_DEVICE" = 1 ] && STEPS+=("device")
 [ "$DO_SONGS" = 1 ] && STEPS+=("songs")
+[ "$DO_PLAYLIST" = 1 ] && STEPS+=("playlist")
 
 STEP_INDEX=0
 MAX_REACHED=-1
@@ -183,6 +207,9 @@ MAX_REACHED=-1
 # fixing a URL does not re-ask the login and the device and song count are not
 # asked a second time.
 RESUME_AT=""
+CHECKS_DONE=0
+SERVER_ONLINE=0
+PLAYLISTS_CACHE=""
 
 # Down should only walk forward over questions already answered.
 step_has_value() {
@@ -192,6 +219,7 @@ step_has_value() {
         username) [ -n "$ND_USER" ] ;;
         password) [ -n "$ND_PASS" ] ;;
         songs)    [ -n "$SONG_COUNT" ] ;;
+        playlist) return 0 ;;
         *)        return 0 ;;
     esac
 }
@@ -290,6 +318,49 @@ ask_songs() {
     return 0
 }
 
+# Fetch playlists synchronously when credentials were not re-checked (e.g. the
+# user chose only "update playlist" on an existing install).
+load_playlists_now() {
+    local u tmp
+    [ -n "$PLAYLISTS_CACHE" ] && [ -r "$PLAYLISTS_CACHE" ] && return 0
+    [ -n "$ND_URLS" ] && [ -n "$ND_USER" ] && [ -n "$ND_PASS" ] || return 1
+    tmp="$(mktemp "${TMPDIR:-/tmp}/shokz-playlists.XXXXXX" 2>/dev/null)" || return 1
+    say "Fetching playlists from Navidrome..."
+    for u in $ND_URLS; do
+        u="${u%/}"
+        [ -n "$u" ] || continue
+        if fetch_playlists "$u" "$ND_USER" "$ND_PASS" 8 "$tmp"; then
+            PLAYLISTS_CACHE="$tmp"
+            SERVER_ONLINE=1
+            return 0
+        fi
+    done
+    rm -f "$tmp"
+    SERVER_ONLINE=0
+    return 1
+}
+
+ask_playlist() {
+    local rc
+    say ""
+    say "--- Music source (playlist or all songs) ---"
+    if [ "$SERVER_ONLINE" = 0 ] && [ "$CHECKS_DONE" = 0 ]; then
+        load_playlists_now || true
+    fi
+    choose_playlist "${PLAYLISTS_CACHE:-}" "$PLAYLIST_ID" "$PLAYLIST_NAME" "$SERVER_ONLINE"; rc=$?
+    [ "$rc" -eq 0 ] || return "$rc"
+    PLAYLIST_ID="$CHOSEN_PLAYLIST_ID"
+    PLAYLIST_NAME="$CHOSEN_PLAYLIST_NAME"
+    if [ -n "$PLAYLIST_NAME" ]; then
+        say "  -> playlist: $PLAYLIST_NAME${CHOSEN_PLAYLIST_COUNT:+ ($CHOSEN_PLAYLIST_COUNT songs)}"
+    elif [ -n "$PLAYLIST_ID" ]; then
+        say "  -> playlist id: $PLAYLIST_ID"
+    else
+        say "  -> all songs (random)"
+    fi
+    return 0
+}
+
 # For the "go back and fix it?" questions, Up means go back and Down means carry on,
 # which matches what those keys do everywhere else. 0 = go back, 1 = carry on.
 ask_fix_it() {
@@ -330,9 +401,18 @@ stop_checks() {
     return 0
 }
 
+cleanup_playlists_cache() {
+    if [ -n "$PLAYLISTS_CACHE" ]; then rm -f "$PLAYLISTS_CACHE"; fi
+    PLAYLISTS_CACHE=""
+    return 0
+}
+
 start_checks() {
     _checks_wanted || return 0
     stop_checks
+    cleanup_playlists_cache
+    CHECKS_DONE=0
+    SERVER_ONLINE=0
     CHECK_ATTEMPT=$((CHECK_ATTEMPT + 1))
     CHECK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/shokz-checks.XXXXXX" 2>/dev/null)"
     [ -n "$CHECK_DIR" ] || return 0
@@ -348,7 +428,13 @@ start_checks() {
     local i=0 u
     for u in $ND_URLS; do
         u="${u%/}"
-        ( diag_url "$u" "$ND_USER" "$ND_PASS" 8 > "$CHECK_DIR/$i.status" 2>/dev/null ) &
+        (
+            st="$(diag_url "$u" "$ND_USER" "$ND_PASS" 8 2>/dev/null)"
+            printf '%s' "$st" > "$CHECK_DIR/$i.status"
+            if [ "$st" = "ok" ]; then
+                fetch_playlists "$u" "$ND_USER" "$ND_PASS" 8 "$CHECK_DIR/$i.playlists.tsv" 2>/dev/null || true
+            fi
+        ) &
         CHECK_PIDS="$CHECK_PIDS $!"
         i=$((i + 1))
     done
@@ -368,9 +454,12 @@ run_checks() {
     local n_total=0 n_ok=0 n_reach=0 dead="" u st rc i pid waiting=0
 
     if ! _checks_wanted && [ "$INSTALLED" = 1 ]; then
-        say ""
-        say "Settings changed only - no server check needed (credentials unchanged)."
-        say ""
+        if [ "$DO_PLAYLIST" = 0 ]; then
+            say ""
+            say "Settings changed only - no server check needed (credentials unchanged)."
+            say ""
+        fi
+        CHECKS_DONE=1
         return 0
     fi
 
@@ -391,6 +480,8 @@ run_checks() {
     fi
     for pid in $CHECK_PIDS; do wait "$pid" 2>/dev/null; done
 
+    cleanup_playlists_cache
+    SERVER_ONLINE=0
     i=0
     for u in $ND_URLS; do
         u="${u%/}"
@@ -404,6 +495,11 @@ run_checks() {
         elif [ "$st" = "ok" ]; then
             say "  ok        : $u (authenticated)"
             n_ok=$((n_ok + 1)); n_reach=$((n_reach + 1))
+            SERVER_ONLINE=1
+            if [ -z "$PLAYLISTS_CACHE" ] && [ -f "$CHECK_DIR/$i.playlists.tsv" ]; then
+                PLAYLISTS_CACHE="$(mktemp "${TMPDIR:-/tmp}/shokz-playlists.XXXXXX" 2>/dev/null)"
+                [ -n "$PLAYLISTS_CACHE" ] && cp "$CHECK_DIR/$i.playlists.tsv" "$PLAYLISTS_CACHE"
+            fi
         else
             say "  rejected  : $u (Subsonic status='$st')"
             n_reach=$((n_reach + 1))
@@ -413,7 +509,7 @@ run_checks() {
     say "  ${n_ok} of ${n_total} authenticated."
     stop_checks
 
-    if [ "$n_ok" -gt 0 ] && [ -z "$dead" ]; then return 0; fi
+    if [ "$n_ok" -gt 0 ] && [ -z "$dead" ]; then CHECKS_DONE=1; return 0; fi
 
     if [ "$n_ok" -gt 0 ]; then
         # Something works but part of the list does not, and a broken fallback is
@@ -422,6 +518,7 @@ run_checks() {
         ask_fix_it "Go back and edit the URL list?"; rc=$?
         [ "$rc" -eq 2 ] && return 2
         [ "$rc" -eq 0 ] && return 4
+        CHECKS_DONE=1
         return 0
     fi
 
@@ -440,25 +537,60 @@ run_checks() {
     read_step_raw "Install anyway, to fix it later? [y/N]" "N"; rc=$?
     case "$rc" in 1|3) rc=0 ;; esac
     [ "$rc" -eq 0 ] || return 2
-    case "$STEP_VALUE" in [Yy]*) return 0 ;; *) return 5 ;; esac
+    case "$STEP_VALUE" in [Yy]*) CHECKS_DONE=1; return 0 ;; *) return 5 ;; esac
+}
+
+handle_check_rc() {  # $1 = rc from run_checks, $2 = resume index if fixing
+    local crc="$1" back_to="$2"
+    case "$crc" in
+        0) return 0 ;;
+        2) say ""
+           say "Cancelled. Nothing was changed."
+           pause_if_double_clicked
+           exit 0 ;;
+        3) step_index_of username; i="$STEP_INDEX"
+           step_index_of password; RESUME_AT=$((STEP_INDEX + 1))
+           RESUME_TARGET="$back_to"
+           return 1 ;;
+        4) step_index_of urls;  i="$STEP_INDEX"
+           RESUME_AT=$((STEP_INDEX + 1))
+           RESUME_TARGET="$back_to"
+           return 1 ;;
+        5) say ""
+           say "Aborted at your request. Nothing was changed."
+           pause_if_double_clicked
+           exit 0 ;;
+        *) return 0 ;;
+    esac
 }
 
 i=0
 rc=0
+RESUME_TARGET=""
 while :; do
     while [ "$i" -lt "${#STEPS[@]}" ]; do
+        # Run credential/URL checks before opening the playlist picker so a wrong
+        # URL or password is caught first and playlists are ready to autocomplete.
+        if [ "${STEPS[$i]}" = "playlist" ] && [ "$CHECKS_DONE" = 0 ] && _checks_wanted; then
+            run_checks; rc=$?
+            if ! handle_check_rc "$rc" "$i"; then
+                continue
+            fi
+        fi
+
         # Re-answering any credential question invalidates a check already running,
         # so drop it; it restarts when the credentials are complete again.
         case "${STEPS[$i]}" in
-            urls|username|password) stop_checks ;;
+            urls|username|password) stop_checks; CHECKS_DONE=0 ;;
         esac
         case "${STEPS[$i]}" in
-            device) ask_device; rc=$? ;;
-            urls)   ask_urls;   rc=$? ;;
+            device)   ask_device;   rc=$? ;;
+            urls)     ask_urls;     rc=$? ;;
             username) ask_username; rc=$? ;;
             password) ask_password; rc=$? ;;
-            songs)  ask_songs;  rc=$? ;;
-            *)      rc=0 ;;
+            songs)    ask_songs;    rc=$? ;;
+            playlist) ask_playlist; rc=$? ;;
+            *)        rc=0 ;;
         esac
         if [ "$rc" -eq 0 ]; then
             [ "$i" -gt "$MAX_REACHED" ] && MAX_REACHED="$i"
@@ -468,7 +600,12 @@ while :; do
             # questions whose answers have not changed.
             if [ -n "$RESUME_AT" ] && [ "$i" -ge "$RESUME_AT" ]; then
                 RESUME_AT=""
-                i="${#STEPS[@]}"
+                if [ -n "$RESUME_TARGET" ]; then
+                    i="$RESUME_TARGET"
+                    RESUME_TARGET=""
+                else
+                    i="${#STEPS[@]}"
+                fi
             fi
         elif [ "$rc" -eq 1 ]; then
             if [ "$i" -gt 0 ]; then
@@ -490,20 +627,15 @@ while :; do
         fi
     done
 
-    run_checks; rc=$?
-    case "$rc" in
-        0) break ;;
-        3) step_index_of username; i="$STEP_INDEX"
-           step_index_of password; RESUME_AT=$((STEP_INDEX + 1)) ;;
-        4) step_index_of urls;  i="$STEP_INDEX"
-           RESUME_AT=$((STEP_INDEX + 1)) ;;
-        5) say ""
-           say "Aborted at your request. Nothing was changed."
-           pause_if_double_clicked
-           exit 0 ;;
-        *) break ;;
-    esac
+    if [ "$CHECKS_DONE" = 0 ]; then
+        run_checks; rc=$?
+        if ! handle_check_rc "$rc" ""; then
+            continue
+        fi
+    fi
+    break
 done
+cleanup_playlists_cache
 say ""
 
 # ------------------------------------------------------------- write config
@@ -514,15 +646,17 @@ cat > "$CONFIG" <<EOF
 # Contains a credential - keep it mode 600 and do NOT commit it to git.
 
 # The player's volume name, i.e. the folder under /Volumes
-DEVICE_NAME="$DEVICE_NAME"
+DEVICE_NAME="$(sh_escape_dq "$DEVICE_NAME")"
 
 # Navidrome base URL(s), tried in order until one answers
-ND_URLS="$ND_URLS"
+ND_URLS="$(sh_escape_dq "$ND_URLS")"
 
-ND_USER="$ND_USER"
-ND_PASS="$ND_PASS"
+ND_USER="$(sh_escape_dq "$ND_USER")"
+ND_PASS="$(sh_escape_dq "$ND_PASS")"
 
 SONG_COUNT=$SONG_COUNT
+PLAYLIST_ID="$(sh_escape_dq "$PLAYLIST_ID")"
+PLAYLIST_NAME="$(sh_escape_dq "$PLAYLIST_NAME")"
 CONNECT_TIMEOUT=8
 EOF
 chmod 600 "$CONFIG"
@@ -532,6 +666,11 @@ log ""
 log "--- config written, password redacted ---"
 while IFS= read -r _ln; do log "  $_ln"; done < "$CONFIG"
 log "permissions     : $(stat -f '%Sp' "$CONFIG" 2>/dev/null)"
+
+script_needs_update() {
+    [ -x "$SCRIPT_DEST" ] || return 0
+    ! diff -q <(tail -n +2 ./bin/auto_fill_shokz.sh) <(tail -n +2 "$SCRIPT_DEST") >/dev/null 2>&1
+}
 
 # ---------------------------------------- install / refresh the script + agent
 if [ "$DO_REFRESH" = 1 ] || [ "$INSTALLED" = 0 ]; then
@@ -672,8 +811,24 @@ EOF
         rm -f "$PROBE_PLIST" 2>/dev/null || true
     fi
 else
-    say ""
-    say "script and agent left as-is (settings are read from the config at run time)"
+    if script_needs_update; then
+        say ""
+        INTERP="$BREW_BASH"
+        if [ -r "$SCRIPT_DEST" ]; then
+            _cur_shebang=$(head -1 "$SCRIPT_DEST" 2>/dev/null | sed 's/^#!//')
+            [ -x "$_cur_shebang" ] && INTERP="$_cur_shebang"
+        fi
+        mkdir -p "$SUPPORT/bin"
+        cp ./bin/auto_fill_shokz.sh "$SCRIPT_DEST"
+        sed -i '' "1s|.*|#!$INTERP|" "$SCRIPT_DEST"
+        chmod 755 "$SCRIPT_DEST"
+        say "updated fill script to latest version: $SCRIPT_DEST"
+        say "(LaunchAgent and volume permission left as-is)"
+        log "updated script  : $SCRIPT_DEST sha256=$(shasum -a 256 "$SCRIPT_DEST" 2>/dev/null | awk '{print $1}')"
+    else
+        say ""
+        say "script and agent left as-is (settings are read from the config at run time)"
+    fi
 fi
 
 say ""
@@ -682,6 +837,7 @@ say "Config   : $CONFIG"
 say "  device     : $DEVICE_NAME"
 say "  url(s)     : $ND_URLS"
 say "  login      : $ND_USER"
+say "  source     : $(format_source "$PLAYLIST_ID" "$PLAYLIST_NAME")"
 say "  songs/fill : $SONG_COUNT"
 say "Agent    : $LABEL"
 say "Log      : ${SHOKZ_LOG:-<none>}"

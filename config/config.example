@@ -16,8 +16,15 @@ ND_URLS="http://navidrome.local:4533 https://music.example.com"
 ND_USER="your-navidrome-username"
 ND_PASS="your-navidrome-password"
 
-# How many random songs each fill downloads.
+# How many songs each fill downloads.
 SONG_COUNT=50
+
+# Optional Navidrome playlist to draw from. Leave both empty to download random
+# songs from the whole library. When set, the playlist is shuffled and up to
+# SONG_COUNT tracks are downloaded. PLAYLIST_ID is matched first; PLAYLIST_NAME
+# is shown in logs and used as a fallback lookup if the playlist is recreated.
+PLAYLIST_ID=""
+PLAYLIST_NAME=""
 
 # Per-request network timeout, seconds.
 CONNECT_TIMEOUT=8
